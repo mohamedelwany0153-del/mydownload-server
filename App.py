@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -11,12 +12,31 @@ from urllib.parse import quote
 from flask import Flask, Response, jsonify, render_template_string, request
 import yt_dlp
 
+try:
+    from curl_cffi import requests as curl_requests
+except Exception:
+    curl_requests = None
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except Exception:
+    ImpersonateTarget = None
+
 app = Flask(__name__)
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
 API_KEY = os.environ.get("API_KEY", "").strip()
 MAX_FILESIZE_BYTES = 150 * 1024 * 1024  # 150 MB limit for Render Free tier
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+}
 
 HOME_HTML = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -204,42 +224,48 @@ def check_auth() -> bool:
     return provided == API_KEY
 
 
-def is_tiktok_url(url: str) -> bool:
-    host = urllib.parse.urlparse(url).netloc.lower()
-    return "tiktok.com" in host
+def http_get_text(url: str, timeout: int = 20, accept_json: bool = False) -> tuple[str, str]:
+    """Fetch text/HTML using Chrome TLS impersonation (curl_cffi) with urllib fallback."""
+    if curl_requests is not None:
+        headers = {"Accept": "application/json"} if accept_json else {"Accept-Language": "en-US,en;q=0.9,ar;q=0.8"}
+        resp = curl_requests.get(url, impersonate="chrome", headers=headers, allow_redirects=True, timeout=timeout)
+        resp.raise_for_status()
+        return resp.text, str(resp.url)
+
+    headers = dict(BROWSER_HEADERS)
+    if accept_json:
+        headers["Accept"] = "application/json"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore"), resp.geturl()
 
 
-def download_tiktok_via_tikwm(url: str, mode: str) -> Response | None:
-    """Reliable TikTok no-watermark fallback for cloud hosting IPs."""
-    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
-    req = urllib.request.Request(
-        api_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+def stream_remote_media(media_url: str, title: str, ext: str = "mp4", mime: str = "video/mp4") -> Response:
+    safe_title = re.sub(r"[^\w\s\-\u0600-\u06FF]", "", title or "video").strip()[:60] or "video"
 
-    if data.get("code") != 0 or not data.get("data"):
-        return None
+    if curl_requests is not None:
+        resp = curl_requests.get(media_url, impersonate="chrome", stream=True, timeout=60)
+        resp.raise_for_status()
+        content_length = resp.headers.get("Content-Length")
 
-    item = data["data"]
-    media_url = item.get("music") if mode == "audio" else (item.get("hdplay") or item.get("play"))
-    if not media_url:
-        return None
+        def curl_gen():
+            try:
+                for chunk in resp.iter_content(chunk_size=64 * 1024):
+                    if chunk:
+                        yield chunk
+            finally:
+                resp.close()
 
-    title = item.get("title") or "tiktok_video"
-    safe_title = re.sub(r"[^\w\s\-\u0600-\u06FF]", "", title).strip()[:60] or "tiktok_video"
-    ext = "mp3" if mode == "audio" else "mp4"
-    mime = "audio/mpeg" if mode == "audio" else "video/mp4"
+        headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{safe_title}.{ext}')}"}
+        if content_length:
+            headers["Content-Length"] = content_length
+        return Response(curl_gen(), mimetype=mime, headers=headers)
 
-    media_req = urllib.request.Request(
-        media_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-    )
+    media_req = urllib.request.Request(media_url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]})
     upstream = urllib.request.urlopen(media_req, timeout=60)
     content_length = upstream.headers.get("Content-Length")
 
-    def stream_upstream():
+    def generator():
         try:
             while True:
                 chunk = upstream.read(64 * 1024)
@@ -249,12 +275,112 @@ def download_tiktok_via_tikwm(url: str, mode: str) -> Response | None:
         finally:
             upstream.close()
 
-    headers = {
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{safe_title}.{ext}')}",
-    }
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{safe_title}.{ext}')}"}
     if content_length:
         headers["Content-Length"] = content_length
-    return Response(stream_upstream(), mimetype=mime, headers=headers)
+    return Response(generator(), mimetype=mime, headers=headers)
+
+
+def is_tiktok_url(url: str) -> bool:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return "tiktok.com" in host
+
+
+def is_twitter_url(url: str) -> bool:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return any(d in host for d in ("twitter.com", "x.com", "vxtwitter.com", "fxtwitter.com", "t.co"))
+
+
+def is_snapchat_url(url: str) -> bool:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return "snapchat.com" in host
+
+
+def download_tiktok_via_tikwm(url: str, mode: str) -> Response | None:
+    """Reliable TikTok no-watermark downloader for cloud hosting IPs."""
+    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+    body, _ = http_get_text(api_url, timeout=20, accept_json=True)
+    data = json.loads(body)
+
+    if data.get("code") != 0 or not data.get("data"):
+        return None
+
+    item = data["data"]
+    media_url = item.get("music") if mode == "audio" else (item.get("hdplay") or item.get("play"))
+    if not media_url:
+        return None
+
+    ext = "mp3" if mode == "audio" else "mp4"
+    mime = "audio/mpeg" if mode == "audio" else "video/mp4"
+    return stream_remote_media(media_url, item.get("title") or "tiktok_video", ext=ext, mime=mime)
+
+
+def download_twitter_via_api(url: str) -> Response | None:
+    """Fast, reliable X / Twitter video downloader using FxTwitter & VxTwitter APIs."""
+    final_url = url
+    if "t.co" in urllib.parse.urlparse(url).netloc.lower():
+        try:
+            _, final_url = http_get_text(url, timeout=15)
+        except Exception:
+            pass
+
+    match = re.search(r"/status/(\d+)", final_url)
+    if not match:
+        return None
+    tweet_id = match.group(1)
+
+    # 1. Try FxTwitter API
+    try:
+        body, _ = http_get_text(f"https://api.fxtwitter.com/i/status/{tweet_id}", timeout=15, accept_json=True)
+        data = json.loads(body)
+        tweet = data.get("tweet") or {}
+        videos = (tweet.get("media") or {}).get("videos") or []
+        if videos and videos[0].get("url"):
+            title = tweet.get("text") or f"twitter_{tweet_id}"
+            return stream_remote_media(videos[0]["url"], title, ext="mp4", mime="video/mp4")
+    except Exception:
+        pass
+
+    # 2. Fallback to VxTwitter API
+    try:
+        body, _ = http_get_text(f"https://api.vxtwitter.com/i/status/{tweet_id}", timeout=15, accept_json=True)
+        data = json.loads(body)
+        for item in data.get("media_extended") or []:
+            if item.get("type") in ("video", "gif") and item.get("url"):
+                title = data.get("text") or f"twitter_{tweet_id}"
+                return stream_remote_media(item["url"], title, ext="mp4", mime="video/mp4")
+    except Exception:
+        pass
+
+    return None
+
+
+def download_snapchat_direct(url: str) -> Response | None:
+    """Direct Snapchat Spotlight & Public Story extractor using Chrome TLS impersonation."""
+    page_html, _ = http_get_text(url, timeout=20)
+    candidates: list[str] = []
+
+    for pattern in (
+        r'"contentUrl"\s*:\s*"(https?://[^"]+)"',
+        r'"mediaUrl"\s*:\s*"(https?://[^"]+)"',
+        r'property="og:video(?::secure_url)?"\s+content="(https?://[^"]+)"',
+        r'content="(https?://[^"]+)"\s+property="og:video(?::secure_url)?"',
+        r'(https://cf-st\.sc-cdn\.net/[^"\'\s<>]+\.mp4[^"\'\s<>]*)',
+        r'(https://cf-st\.sc-cdn\.net/d/[^"\'\s<>]+)',
+    ):
+        for found in re.findall(pattern, page_html):
+            clean = html.unescape(found).replace("\\u002F", "/").replace("\\/", "/").replace("\\u0026", "&")
+            if clean.startswith("http") and clean not in candidates:
+                candidates.append(clean)
+
+    for media_url in candidates:
+        if any(tok in media_url.lower() for tok in (".mp4", "sc-cdn.net", "video", "/d/", "/v/")):
+            try:
+                return stream_remote_media(media_url, "snapchat_video", ext="mp4", mime="video/mp4")
+            except Exception:
+                continue
+
+    return None
 
 
 def build_ydl_opts(tmpdir: str, mode: str) -> dict:
@@ -272,10 +398,15 @@ def build_ydl_opts(tmpdir: str, mode: str) -> dict:
         "quiet": True,
         "no_warnings": True,
         "max_filesize": MAX_FILESIZE_BYTES,
-        "socket_timeout": 30,
+        "socket_timeout": 25,
     }
     if HAS_FFMPEG and mode != "audio":
         opts["merge_output_format"] = "mp4"
+    if curl_requests is not None and ImpersonateTarget is not None:
+        try:
+            opts["impersonate"] = ImpersonateTarget("chrome")
+        except Exception:
+            pass
     return opts
 
 
@@ -286,7 +417,7 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "ffmpeg": HAS_FFMPEG})
+    return jsonify({"status": "ok", "ffmpeg": HAS_FFMPEG, "curl_cffi": curl_requests is not None})
 
 
 @app.route("/api/info", methods=["GET", "POST"])
@@ -329,15 +460,34 @@ def download_media():
     if not url:
         return jsonify({"error": "لم يتم العثور على رابط صحيح"}), 400
 
-    # Fast no-watermark path for TikTok (avoids cloud IP blocks on Render)
+    # 1. TikTok fast no-watermark path
     if is_tiktok_url(url):
         try:
-            tikwm_resp = download_tiktok_via_tikwm(url, mode)
-            if tikwm_resp is not None:
-                return tikwm_resp
+            resp = download_tiktok_via_tikwm(url, mode)
+            if resp is not None:
+                return resp
         except Exception:
             pass
 
+    # 2. Twitter / X fast path
+    if is_twitter_url(url) and mode == "video":
+        try:
+            resp = download_twitter_via_api(url)
+            if resp is not None:
+                return resp
+        except Exception:
+            pass
+
+    # 3. Snapchat Spotlight / Public Story direct path (with Chrome TLS impersonation)
+    if is_snapchat_url(url) and mode == "video":
+        try:
+            resp = download_snapchat_direct(url)
+            if resp is not None:
+                return resp
+        except Exception:
+            pass
+
+    # 4. Universal yt-dlp path (YouTube, Instagram, Facebook, Reddit, etc.)
     tmpdir = tempfile.mkdtemp(prefix="mydl_")
     try:
         opts = build_ydl_opts(tmpdir, mode)
