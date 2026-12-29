@@ -1,7 +1,10 @@
+import json
 import os
 import re
 import shutil
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
@@ -201,6 +204,59 @@ def check_auth() -> bool:
     return provided == API_KEY
 
 
+def is_tiktok_url(url: str) -> bool:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return "tiktok.com" in host
+
+
+def download_tiktok_via_tikwm(url: str, mode: str) -> Response | None:
+    """Reliable TikTok no-watermark fallback for cloud hosting IPs."""
+    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+    req = urllib.request.Request(
+        api_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if data.get("code") != 0 or not data.get("data"):
+        return None
+
+    item = data["data"]
+    media_url = item.get("music") if mode == "audio" else (item.get("hdplay") or item.get("play"))
+    if not media_url:
+        return None
+
+    title = item.get("title") or "tiktok_video"
+    safe_title = re.sub(r"[^\w\s\-\u0600-\u06FF]", "", title).strip()[:60] or "tiktok_video"
+    ext = "mp3" if mode == "audio" else "mp4"
+    mime = "audio/mpeg" if mode == "audio" else "video/mp4"
+
+    media_req = urllib.request.Request(
+        media_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    )
+    upstream = urllib.request.urlopen(media_req, timeout=60)
+    content_length = upstream.headers.get("Content-Length")
+
+    def stream_upstream():
+        try:
+            while True:
+                chunk = upstream.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            upstream.close()
+
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{safe_title}.{ext}')}",
+    }
+    if content_length:
+        headers["Content-Length"] = content_length
+    return Response(stream_upstream(), mimetype=mime, headers=headers)
+
+
 def build_ydl_opts(tmpdir: str, mode: str) -> dict:
     if mode == "audio":
         fmt = "bestaudio[ext=m4a]/bestaudio/best"
@@ -217,12 +273,6 @@ def build_ydl_opts(tmpdir: str, mode: str) -> dict:
         "no_warnings": True,
         "max_filesize": MAX_FILESIZE_BYTES,
         "socket_timeout": 30,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-            )
-        },
     }
     if HAS_FFMPEG and mode != "audio":
         opts["merge_output_format"] = "mp4"
@@ -278,6 +328,15 @@ def download_media():
     url = extract_url(raw)
     if not url:
         return jsonify({"error": "لم يتم العثور على رابط صحيح"}), 400
+
+    # Fast no-watermark path for TikTok (avoids cloud IP blocks on Render)
+    if is_tiktok_url(url):
+        try:
+            tikwm_resp = download_tiktok_via_tikwm(url, mode)
+            if tikwm_resp is not None:
+                return tikwm_resp
+        except Exception:
+            pass
 
     tmpdir = tempfile.mkdtemp(prefix="mydl_")
     try:
